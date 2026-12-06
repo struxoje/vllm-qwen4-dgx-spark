@@ -30,6 +30,7 @@ Everything runs inside the container. Nothing is installed on the host.
 - [What `run-fast.sh` does and why](#what-run-fastsh-does-and-why)
 - [Patch notes](#patch-notes)
 - [Benchmarks](#benchmarks)
+- [Quality](#quality)
 - [Things that did not help](#things-that-did-not-help)
 - [Troubleshooting](#troubleshooting)
 - [Credits](#credits)
@@ -442,6 +443,66 @@ Results, `./run-fast.sh`, llama-benchy 0.4.0, `--latency-mode generation`, 3 run
 Generation (tg) varies ±5–10 t/s from run to run, because speculative
 decoding accepts a different number of tokens depending on the text. An
 earlier c8 run measured 290 t/s total.
+
+## Quality
+
+`run-fast.sh` was compared against a **reference** server running the
+checkpoint as shipped: `DRAFT_LM_HEAD_QUANT=none ./run.sh`, which keeps the BF16
+layers and runs MTP with 3 draft tokens and the original head. Both ran on the
+same Spark, on the same day, with the same tools and seeds.
+
+**[tool-eval-bench](https://pypi.org/project/tool-eval-bench/) 3.2.0** (109
+agent and tool-calling scenarios; `--seed 42 --temperature 0 --hardmode`):
+
+| | run-fast | reference |
+|---|---|---|
+| score | 91 / 100 | 92 / 100 |
+
+The two runs differ in a handful of scenarios in both directions (e.g. TC-11 and
+TC-14 are partial on run-fast and pass on the reference). For scale, the
+published FP8 and NVFP4 recipes elsewhere score 93.
+
+**Quality gate**: `bench/gate_quality.py` from
+[prestonlogan/Qwen4-35B-Single-DGX-Spark](https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark),
+run unmodified (`--repeats 10`):
+
+| test | run-fast | reference |
+|---|---|---|
+| 60-step chained arithmetic (10 sampled) | 10/10 | 9/10 |
+| math (greedy) | 5/5 | 5/5 |
+| code (greedy, unit tests) | 3/4 | 4/4 |
+| tool calls | 6/6 | 6/6 |
+| needle at 4k / 32k / 100k tokens | 3/3 | 3/3 |
+| 300-item list (10 sampled) | 8/10 | 7/10 |
+| repetition loops | 1/38 | 0/38 |
+
+The gate's strict comparison flags the one greedy code miss and the single loop,
+because it allows no noise margin for those. Both are single samples, so they
+were re-tested with **repeated sampling** using the same prompts, graders and
+loop detector (temperature 1.0, 4 code tasks × 10 seeds with thinking on,
+plus 30 list runs):
+
+| test | run-fast | reference |
+|---|---|---|
+| code, 40 sampled solutions | **37/40** | 34/40 |
+| ↳ `rle_codec` (the greedy miss) | 7/10 | 5/10 |
+| 300-item list | 22/30 | 22/30 |
+| repetition loops | 2/70 | 2/70 |
+
+The reference loops at the same rate, and `rle_codec` is a coin-flip task for
+both setups. The model often appends its own self-test, which feeds digits to
+an encoder that only accepts letters and crashes. Conclusion: **no measurable
+quality loss from `run-fast.sh`**, at 2.4× the reference's decode speed.
+
+Reproduce: start the server, then
+`pip install tool-eval-bench==3.2.0 && tool-eval-bench --base-url http://localhost:8000 --model spark --backend vllm --seed 42 --temperature 0 --hardmode`
+(inside a container, as `bench/benchy.sh` does), and run the gate from
+Preston's repo with `--model spark`.
+
+> **Note on `--needle`:** tool-eval-bench's needle test sizes its haystack to the
+> server's `max_model_len` (up to 1M tokens here). While it runs, every other
+> request slows to a few tok/s. Give it `--needle-lengths` or a smaller
+> `MAX_MODEL_LEN` if you need the server for anything else at the same time.
 
 ## Things that did not help
 
