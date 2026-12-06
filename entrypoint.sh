@@ -16,6 +16,8 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
 MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-nvfp4}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
+# GDN recurrent state: auto = the checkpoint's float32; bfloat16 halves its traffic.
+SSM_CACHE_DTYPE="${SSM_CACHE_DTYPE:-auto}"
 MOE_BACKEND="${MOE_BACKEND:-auto}"
 LINEAR_BACKEND="${LINEAR_BACKEND:-auto}"
 # 3 MTP draft tokens per the model's reference config. The NVFP4 draft lm_head
@@ -46,6 +48,7 @@ args=(
   --performance-mode "$PERF_MODE"
   --kv-cache-dtype "$KV_CACHE_DTYPE"
   --attention-config.indexer_kv_dtype "$INDEXER_KV_DTYPE"
+  --mamba-ssm-cache-dtype "$SSM_CACHE_DTYPE"
   --moe-backend "$MOE_BACKEND"
   --linear-backend "$LINEAR_BACKEND"
   --disable-flashinfer-autotune
