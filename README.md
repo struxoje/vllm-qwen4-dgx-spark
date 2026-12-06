@@ -66,6 +66,7 @@ curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '
 
 python3 bench/smoke.py      # reasoning + tool call + decode speed
 python3 bench/decode.py     # the benchmark behind the numbers below
+./bench/benchy.sh           # llama-benchy, the format DGX Spark forum posts use
 ```
 
 Add `"chat_template_kwargs": {"enable_thinking": false}` to a request to skip
@@ -83,6 +84,8 @@ the reasoning phase.
 | `patches/` | Build-time source patches for vLLM and FlashInfer (see [Patch notes](#patch-notes)) |
 | `bench/decode.py` | Single-request decode benchmark |
 | `bench/smoke.py` | Reasoning-parser, tool-call and decode smoke test |
+| `bench/benchy.sh` | Runs [llama-benchy](https://github.com/eugr/llama-benchy) inside the image against the server |
+| `bench/benchy_qwen4.py` | llama-benchy wrapper that loads the real Qwen4 tokenizer (see below) |
 
 ## Build
 
@@ -387,6 +390,58 @@ token).
 
 `bench/smoke.py`'s 800-word essay (temperature 0.7) went from 57–58 tok/s at S0
 to 83–85 tok/s with `run-fast.sh`.
+
+### llama-benchy
+
+[llama-benchy](https://github.com/eugr/llama-benchy) (by eugr) reports results
+in llama.cpp `llama-bench` format and is what most DGX Spark forum posts quote.
+`bench/benchy.sh` runs it inside the `qwen4-spark` image against the running
+server, so nothing is installed on the host:
+
+```bash
+./bench/benchy.sh                                   # pp2048/tg128 at depth 0, 4k, 16k, 32k
+./bench/benchy.sh --depth 0 --concurrency 1 2 4 8   # concurrency sweep
+OUT=mine.md ./bench/benchy.sh                       # also save the table to bench/results/mine.md
+```
+
+The first run needs internet once, to `pip install llama-benchy==0.4.0` and
+download the prompt text. Both are cached in `~/.cache/qwen4-spark/`. Extra
+arguments go straight to llama-benchy, and a repeated flag (e.g. `--depth`)
+overrides the default. `BASE_URL`, `MODEL` (HF id, used for the tokenizer)
+and `SERVED_NAME` can be overridden.
+
+**Why the wrapper:** Qwen4's tokenizer is custom code (`tokenization_qwen4.py`,
+tiktoken-based), and llama-benchy always loads tokenizers with
+`trust_remote_code=False`. Run plainly (`uvx llama-benchy …`), it prints
+`Falling back to 'gpt2' tokenizer as approximation` and measures every prompt
+and depth size in GPT-2 tokens, which are about 19% off on its prompt text.
+`bench/benchy_qwen4.py` loads the tokenizer with remote code enabled, prints
+`Tokenizer: Qwen4Tokenizer from …`, and exits instead of falling back. Keep
+that in mind when comparing against Qwen4 numbers posted elsewhere.
+
+Results, `./run-fast.sh`, llama-benchy 0.4.0, `--latency-mode generation`, 3 runs:
+
+| test | t/s | peak t/s | ttfr (ms) |
+|---|---|---|---|
+| pp2048 | 6098 ± 48 | | 380 |
+| tg128 | 109.6 ± 7.9 | 111.3 | |
+| pp2048 @ d4096 | 6350 ± 53 | | 1012 |
+| tg128 @ d4096 | 111.9 ± 11.4 | 116.0 | |
+| pp2048 @ d16384 | 6080 ± 16 | | 3076 |
+| tg128 @ d16384 | 104.0 ± 1.9 | 108.3 | |
+| pp2048 @ d32768 | 5967 ± 8 | | 5879 |
+| tg128 @ d32768 | 105.4 ± 7.7 | 109.7 | |
+
+| concurrency | tg128 t/s total | t/s per request | pp2048 ttfr (ms) |
+|---|---|---|---|
+| 1 | 107.5 | 107.5 | 364 |
+| 2 | 175.5 | 89.8 | 687 |
+| 4 | 241.1 | 65.1 | 1280 |
+| 8 | 223.6 (peak 405) | 41.0 | 2185 |
+
+Generation (tg) varies ±5–10 t/s from run to run, because speculative
+decoding accepts a different number of tokens depending on the text. An
+earlier c8 run measured 290 t/s total.
 
 ## Things that did not help
 
