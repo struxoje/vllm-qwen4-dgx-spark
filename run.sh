@@ -35,11 +35,13 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 env_args=()
 for v in MODEL SERVED_NAME MAX_MODEL_LEN GPU_MEM_UTIL MAX_NUM_SEQS MAX_BATCHED_TOKENS \
          KV_CACHE_DTYPE INDEXER_KV_DTYPE MOE_BACKEND LINEAR_BACKEND NUM_SPEC_TOKENS SPEC_CONFIG DRAFT_LM_HEAD_QUANT TARGET_LM_HEAD_QUANT \
-         SPEC_METHOD DFLASH_MODEL DFLASH_TOKENS DFLASH_KV_DTYPE DFLASH_EXTRA QUANT_CONFIG \
+         SPEC_METHOD DFLASH_MODEL DFLASH_TOKENS DFLASH_KV_DTYPE DFLASH_EXTRA DFLASH_DRAFT_VOCAB QUANT_CONFIG HC_UP_QUANT HC_UP_FUSED HC_DOWN_QUANT \
          VLLM_MARLIN_USE_ATOMIC_ADD \
          PERF_MODE VLLM_EXTRA_ARGS HF_TOKEN; do
   [[ -n "${!v:-}" ]] && env_args+=(-e "$v")
 done
+# DOCKER_ENV="A=1 B=2": extra environment variables for the container.
+for kv in ${DOCKER_ENV:-}; do env_args+=(-e "$kv"); done
 
 run=(docker run --name "$NAME" --gpus all --privileged --ipc=host --shm-size 16g
   --ulimit memlock=-1 --ulimit stack=67108864

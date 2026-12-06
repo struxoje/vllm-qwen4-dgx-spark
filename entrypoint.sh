@@ -59,6 +59,14 @@ SPEC_METHOD="${SPEC_METHOD:-mtp}"
 DFLASH_MODEL="${DFLASH_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}"
 DFLASH_TOKENS="${DFLASH_TOKENS:-7}"   # block_size 8 = anchor + 7 drafts
 DFLASH_KV_DTYPE="${DFLASH_KV_DTYPE:-bfloat16}"  # draft KV; FP4 KV breaks the draft
+# Draft from a trimmed NVFP4 head over the N most common tokens (0 = full head).
+export QWEN4_DFLASH_DRAFT_VOCAB="${DFLASH_DRAFT_VOCAB:-0}"
+# Hyper-connection up projections: HC_UP_QUANT=1 lets QUANT_CONFIG quantize them;
+# HC_UP_FUSED=1 uses the fused BF16 up+gate+mix kernel on SM 12.x (not with HC_UP_QUANT).
+export QWEN4_HC_UP_QUANT="${HC_UP_QUANT:-0}"
+export QWEN4_HC_UP_FUSED="${HC_UP_FUSED:-0}"
+# HC_DOWN_QUANT=1 lets QUANT_CONFIG quantize the HC down+inject projections.
+export QWEN4_HC_DOWN_QUANT="${HC_DOWN_QUANT:-0}"
 
 # SPEC_CONFIG (full JSON) overrides everything below.
 if [[ -n "${SPEC_CONFIG:-}" ]]; then

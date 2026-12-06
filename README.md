@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on one NVIDIA DGX Spark — vLLM, ~104 tok/s single-stream
+# Qwen4-35B-A3B on one NVIDIA DGX Spark — vLLM, ~122 tok/s single-stream
 
 A thin Docker layer on top of the vLLM project's official Qwen4 image that runs
 [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
@@ -6,7 +6,8 @@ on a single DGX Spark (GB10, SM 12.1), with:
 
 - **DFlash2 speculative decoding** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) — not supported for Qwen4 by stock vLLM, enabled by a patch here
 - **NVFP4 KV cache** on SM 12.1 (stock image only ships the kernels for SM 12.0)
-- **Online quantization** of every layer the checkpoint leaves in BF16 (lm_head, GDN projections, shared experts, attention, and the drafter's MLPs)
+- **Online quantization** of nearly every layer the checkpoint leaves in BF16 (lm_head, GDN projections, shared experts, attention, hyper-connection up and down projections, and the drafter's MLPs and attention)
+- **A trimmed-vocabulary drafter head**, so drafting no longer reads the full 248k-token lm_head every step
 - OpenAI-compatible server with the Qwen4 reasoning and tool-call parsers, served as `spark`
 
 Everything runs inside the container. Nothing is installed on the host.
@@ -15,7 +16,7 @@ Everything runs inside the container. Nothing is installed on the host.
 |---|---|
 | Stock image, no speculation | 34 |
 | Stock image, MTP 3 tokens (reference config) | 43.5 |
-| **`./run-fast.sh` (this repo)** | **~104** |
+| **`./run-fast.sh` (this repo)** | **~122** |
 
 ---
 
@@ -77,7 +78,7 @@ the reasoning phase.
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | `FROM vllm/vllm-openai:qwen4` (pinned digest) + the five patches + entrypoint |
+| `Dockerfile` | `FROM vllm/vllm-openai:qwen4` (pinned digest) + the ten patches + entrypoint |
 | `entrypoint.sh` | Builds the `vllm serve` command line from environment variables |
 | `run.sh` | Host-side launcher: builds the image if missing, starts the `qwen4` container |
 | `run-fast.sh` | `run.sh` with the fastest measured settings as defaults |
@@ -172,9 +173,14 @@ what `run-fast.sh` changes.
 | `DFLASH_TOKENS` | `7` | `3` | DFlash draft tokens (see the QSA note in [Troubleshooting](#troubleshooting)) |
 | `DFLASH_KV_DTYPE` | `bfloat16` | | Drafter KV cache (FP4 KV breaks the drafter) |
 | `DFLASH_EXTRA` | unset | see below | Extra JSON members appended to the DFlash speculative config |
+| `DFLASH_DRAFT_VOCAB` | `0` | `65536` | Rows of the drafter's trimmed NVFP4 head (multiple of 128; `0` = full head). [Patch 6](#6-patch_vllm_dflash_draft_vocab_trimpy) |
+| `HC_UP_QUANT` | `0` | `1` | Let `QUANT_CONFIG` quantize the hyper-connection up projections. [Patch 8](#8-patch_vllm_qwen4_hc_up_quantpy) |
+| `HC_DOWN_QUANT` | `0` | `1` | Let `QUANT_CONFIG` quantize the hyper-connection down+inject projections. [Patch 10](#10-patch_vllm_qwen4_hc_down_quantpy) |
+| `HC_UP_FUSED` | `0` | | Use the fused BF16 HC up+gate+mix kernel on SM 12.x; not with `HC_UP_QUANT`. [Patch 9](#9-patch_vllm_qwen4_hc_up_fused_sm12xpy) |
 | `SPEC_CONFIG` | unset | | Full `--speculative-config` JSON; overrides all spec settings above |
 | `PERF_MODE` | `interactivity` | | vLLM `--performance-mode` |
 | `VLLM_EXTRA_ARGS` | unset | | Extra `vllm serve` args (word-split, so no spaces inside values) |
+| `DOCKER_ENV` | unset | | Extra container environment, `"A=1 B=2"` (word-split), e.g. `QWEN4_GB10_PLANS=0` |
 | `HF_TOKEN` | unset | | Forwarded by name if set in your shell |
 
 Fixed flags: `--enable-prefix-caching --enable-chunked-prefill
@@ -193,16 +199,24 @@ the PLE n-gram table is FP8, but about 4 GB of weights that run on *every*
 token are still BF16. `run-fast.sh` removes nearly all of that BF16 traffic
 and makes each target forward pass yield more tokens.
 
-1. **Online target quantization** (`QUANT_CONFIG`, vLLM's own `--quantization-config`):
+1. **Online target quantization** (`QUANT_CONFIG`, vLLM's own `--quantization-config`,
+   plus `HC_UP_QUANT=1` and `HC_DOWN_QUANT=1`):
    ```json
    {"targets": {
      "re:.*\\.linear_attn\\.(in_proj_qkvz|out_proj)$":            "nvfp4_weight_only",
      "re:.*\\.mlp\\.shared_expert\\.(gate_up_proj|down_proj)$":   "nvfp4_weight_only",
-     "re:.*\\.self_attn\\.(qkv_proj|o_proj)$":                    "fp8_per_channel"}}
+     "re:.*hyper_connection\\.input_mix_weight_up$":              "nvfp4_weight_only",
+     "re:.*hyper_connection\\.input_mix_weight_down_block_inject$": "nvfp4_weight_only",
+     "re:.*\\.self_attn\\.(qkv_proj|o_proj)$":                    "nvfp4_weight_only"}}
    ```
-   The 30 Gated-DeltaNet layers' projections and the 40 shared experts become
-   W4A16 Marlin kernels; the 10 full-attention layers become FP8 CUTLASS.
-   **Biggest single win: 72.5 → 93.9 tok/s.** It also frees ~1.8 GiB.
+   The 30 Gated-DeltaNet layers' projections, the 40 shared experts, the 10
+   full-attention layers and the 80 hyper-connection up and 80 down+inject
+   projections become W4A16 Marlin kernels. **Biggest single win: 72.5 → 93.9
+   tok/s** for the GDN/shared-expert part; the hyper-connection and attention
+   entries added about 18 tok/s more in the second sweep (see
+   [Benchmarks](#benchmarks)). The hyper-connection entries only take effect
+   with `HC_UP_QUANT=1` / `HC_DOWN_QUANT=1`
+   ([patch 8](#8-patch_vllm_qwen4_hc_up_quantpy), [patch 10](#10-patch_vllm_qwen4_hc_down_quantpy)).
 2. **NVFP4 target lm_head** (`TARGET_LM_HEAD_QUANT=nvfp4`, [patch 3](#3-patch_vllm_target_lm_head_quantpy)).
    The 248k × 2048 head is 1 GB in BF16 and is read on every verify step.
 3. **DFlash2 drafter** (`SPEC_METHOD=dflash`, [patch 4](#4-patch_vllm_qwen4_dflash_tapspy)).
@@ -214,8 +228,11 @@ and makes each target forward pass yield more tokens.
    Block rejection accepts more of the draft under sampling (temperature > 0),
    which is how chat traffic runs.
 5. **Quantized drafter** (`"quantization_config"` inside `DFLASH_EXTRA`, [patch 5](#5-patch_vllm_spec_draft_quant_configpy)):
-   the drafter's MLP and `fc` layers (~420 MB BF16) become NVFP4 weight-only.
-6. **Marlin experts** (`MOE_BACKEND=marlin`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`):
+   the drafter's MLP, `fc` and attention `qkv_proj`/`o_proj` become NVFP4 weight-only.
+6. **Trimmed drafter head** (`DFLASH_DRAFT_VOCAB=65536`, [patch 6](#6-patch_vllm_dflash_draft_vocab_trimpy)):
+   the drafter picks its candidates from a 65,536-row NVFP4 head instead of
+   the full 248,320-row target head, saving ~0.9 ms per decode step.
+7. **Marlin experts** (`MOE_BACKEND=marlin`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`):
    W4A16 routed experts beat FlashInfer's W4A4 path at batch 1.
 
 The NVFP4 KV cache ([patch 1](#1-patch_cake_qsa_sm121py)) doesn't change decode
@@ -225,7 +242,7 @@ speed much, but roughly doubles KV capacity versus BF16 (~5.8 M tokens of KV at
 **Accuracy note.** Online quantization of the target (items 1 and 2) changes
 its logits slightly, so greedy outputs differ in wording from the BF16-layer
 model. In testing, answers stayed coherent and correct, and tool calling and
-the reasoning parser worked. Drafter-side changes (3–5) never change *what*
+the reasoning parser worked. Drafter-side changes (3–6) never change *what*
 the target accepts, only how many tokens it accepts per step. If you need
 outputs as close to the checkpoint as possible, use `./run.sh` (MTP, BF16 layers).
 
@@ -233,7 +250,7 @@ outputs as close to the checkpoint as possible, use `./run.sh` (MTP, BF16 layers
 
 All patches run during `docker build`, in Dockerfile order. Each one checks
 that its anchor text occurs exactly once and stops the build otherwise. The
-four vLLM patches leave a marker comment, so they can safely run twice.
+vLLM patches leave a marker comment, so they can safely run twice.
 
 ### 1. `patch_cake_qsa_sm121.py`
 
@@ -290,7 +307,8 @@ which:
 
 Speculative drafters that share the target head (MTP, DFlash) pick up the
 quantized head automatically, which is why `entrypoint.sh` drops
-`DRAFT_LM_HEAD_QUANT` when this is on. NVFP4 measured faster than FP8.
+`DRAFT_LM_HEAD_QUANT` when this is on. (With patch 6 active, the DFlash2
+drafter uses its own trimmed head instead.) NVFP4 measured faster than FP8.
 
 ### 4. `patch_vllm_qwen4_dflash_taps.py`
 
@@ -354,14 +372,141 @@ BF16. The patch:
   given) and that `quantization_config`.
 
 When the field isn't set, behaviour is identical to stock. `run-fast.sh` uses
-it to quantize the DFlash2 drafter's `mlp.gate_up_proj`, `mlp.down_proj` and
-`fc` to `nvfp4_weight_only`. The startup log then lists those layers under
+it to quantize the DFlash2 drafter's `mlp.gate_up_proj`, `mlp.down_proj`, `fc`
+and `self_attn.{qkv_proj,o_proj}` to `nvfp4_weight_only`. The startup log then lists those layers under
 `MarlinNvFp4LinearKernel`.
+
+### 6. `patch_vllm_dflash_draft_vocab_trim.py`
+
+**Files:** `vllm/v1/worker/gpu/model_runner.py`,
+`vllm/model_executor/models/qwen3_dflash2.py`.
+**Enables:** `DFLASH_DRAFT_VOCAB=N`, passed to the container as
+`QWEN4_DFLASH_DRAFT_VOCAB`. Needs patch 3 (it uses the same hook).
+
+**Why.** DFlash2 drafts by taking the top 16 tokens of the shared target
+lm_head and letting its candidate selector pick among them. That head has
+248,320 rows, so every decode step read it twice: once to verify and once to
+draft. A profile showed the drafting read alone at ~1.25 ms per step (~5% of
+the step).
+
+**What it does.**
+
+- Right after the target loads, while its head is still BF16, it copies N rows
+  into a separate NVFP4 head: the first N − 33 regular token ids (BPE ids are
+  roughly ordered by merge frequency, so these are the most common tokens)
+  plus the 33 special/added tokens (248044–248076). It logs
+  `DFlash draft head: NVFP4, N of 248320 vocab rows.` Only then is the target
+  head quantized (patch 3), so neither copy is quantized twice.
+- After the drafter loads, it attaches that head and the row → token-id map
+  to the drafter. `compute_candidates` then runs the trimmed head and maps
+  the chosen ids back to full-vocabulary ids before the candidate selector
+  sees them.
+
+Tokens outside the subset are never drafted. The target still verifies every
+token, so outputs keep the target's distribution; only acceptance can change.
+With `DFLASH_DRAFT_VOCAB` unset or `0`, nothing changes.
+
+**Gain:** 103.6 → 109.1 tok/s at 65,536 rows. 98,304 rows gave 105.3, so the
+smaller head wins.
+
+### 7. `patch_vllm_qwen4_gb10_skinny_gemm_plans.py`
+
+**File:** `vllm/models/qwen4_exp/nvidia/low_latency_gemm.py`.
+**Enables:** tuned low-latency GEMMs for the 35B-A3B's small BF16 layers on
+GB10. On by default; `QWEN4_GB10_PLANS=0` turns it off at runtime.
+
+**Why.** vLLM's Qwen4 code sends small BF16 decode GEMMs to a CuTe "skinny
+GEMM" when the layer's `(N, K)` shape has a tuned plan for the GPU. The
+shipped SM 12.1 table only has hidden-2560 shapes, so on the 35B-A3B (hidden
+2048) the router, shared-expert gate, GDN `in_proj_ba`, QSA indexer
+projection and PLE `kv_proj` all fell back to cuBLAS.
+
+**What it does.** Adds plans for those shapes at M = 4 (one token plus three
+drafts) and M = 1. Each was picked by timing a grid of configs on a Spark
+against `F.linear`, keeping only the ones that won. The startup log lists the
+layers under `Qwen4ExpLowLatencyLinearMethod`.
+
+**Gain:** none measurable end to end (103.6 tok/s with it, 104.7 without,
+inside the ±3 tok/s run-to-run noise). It is kept because a profile confirms
+the router and gates now run the CuTe kernel and it costs nothing.
+
+### 8. `patch_vllm_qwen4_hc_up_quant.py`
+
+**File:** `vllm/models/qwen4_exp/nvidia/hyperconnection.py`.
+**Enables:** `HC_UP_QUANT=1` (container: `QWEN4_HC_UP_QUANT`).
+
+**Why.** Each decoder layer has two hyper-connection modules whose low-rank
+mixing weights are BF16. The 80 up projections (8192 × 256 each) read about
+335 MB per decode step. The model builds them with `quant_config=None`, so
+`--quantization-config` never reaches them.
+
+**What it does.** With the switch on, the up projections are built with the
+model's quant config, so a `QUANT_CONFIG` target such as
+`"re:.*hyper_connection\\.input_mix_weight_up$": "nvfp4_weight_only"` applies.
+On SM 12.x these projections already run through their own linear layer
+(the fused kernels that read the weight directly are SM 9.0/10.x only), so
+the quantized kernel is simply used instead. The down projections are
+handled separately by patch 10. Off by default; with it off the model is unchanged.
+
+**Gain:** 105.9 → 113.3 tok/s (NVFP4). FP8 per-channel was slower: 107.7
+versus 112.0 for NVFP4 in a separate A/B on the same base.
+
+### 9. `patch_vllm_qwen4_hc_up_fused_sm12x.py`
+
+**File:** `vllm/models/qwen4_exp/nvidia/hyperconnection.py`.
+**Enables:** `HC_UP_FUSED=1` (container: `QWEN4_HC_UP_FUSED`). Optional; not
+used by `run-fast.sh`.
+
+**Why.** vLLM has a fused CuTe kernel for the hyper-connection up step
+(GEMM, sigmoid gate and mix over the 4 streams in one kernel). It only needs
+SM 8.0 features, but vLLM only enables it on SM 9.0 and 10.x, so on a Spark
+the step runs as a cuBLAS GEMM plus a separate gate/mix kernel, 80 times per
+step.
+
+**What it does.** Allows SM 12.x to use the fused kernel for decode-sized
+batches (M ≤ 16), as SM 9.0 does, including its warmup. It needs the BF16
+weight, so it can't be combined with `HC_UP_QUANT`.
+
+**Gain:** works, but quantizing the weights (patch 8) is faster: 109.9 tok/s
+with the fused kernel versus 113.3 with NVFP4 up projections, on the same
+base. (The fused run also moved the indexer projection and PLE `kv_proj` to
+FP8, which showed no effect on their own.) Kept as an option for setups that want to keep these weights in BF16.
+
+### 10. `patch_vllm_qwen4_hc_down_quant.py`
+
+**File:** `vllm/models/qwen4_exp/nvidia/hyperconnection.py`.
+**Enables:** `HC_DOWN_QUANT=1` (container: `QWEN4_HC_DOWN_QUANT`).
+
+**Why.** After patch 8, the largest BF16 read left per decode step was the
+hyper-connection *down* side: each of the 80 HC modules has a merged
+down+inject projection (256 low-rank + 4 injection rows, × 8192), about
+357 MB per step in total. Like the up projection it is built with
+`quant_config=None`, and it runs through a fused BF16 down+SiLU CuTe kernel.
+
+**What it does.** With the switch on:
+
+- the merged `input_mix_weight_down_block_inject` projection is built with
+  the model's quant config, so a `QUANT_CONFIG` target such as
+  `"re:.*hyper_connection\\.input_mix_weight_down_block_inject$": "nvfp4_weight_only"`
+  applies;
+- its output rows are padded to a multiple of 64 instead of 16 (260 → 320),
+  because Marlin needs that. The pad rows are zero and their outputs are
+  dropped, as before;
+- the fused BF16 kernel is skipped. The projection runs on its own quantized
+  kernel, followed by the existing SiLU kernel.
+
+Even with the padding, NVFP4 reads about a third of the BF16 bytes. The final
+mixer's small down projection (not a merged one) stays BF16. Off by default;
+with it off the model is unchanged.
+
+**Gain:** 113.3 → 122.6 tok/s (NVFP4, mean of 3 runs each in the same
+session). FP8 per-channel gave 115.2.
 
 ## Benchmarks
 
 DGX Spark, single request, `bench/decode.py` (3 prompts × up to 1000 output
-tokens, temperature 0.6, thinking off), mean of 2 runs, December 2026. "acc"
+tokens, temperature 0.6, thinking off), December 2026. First sweep: mean of
+2 runs; second sweep: mean of 2–3 runs. "acc"
 is vLLM's mean acceptance length (tokens per target step, including the bonus
 token).
 
@@ -387,10 +532,28 @@ token).
 | S3 | S2, k=3 + probabilistic/block | 95.1 |
 | S3b | S2, k=4 + probabilistic/block | 92.3 |
 | S4 | S2 + NVFP4 drafter | 99.2 |
-| **S4b** | **S3 + NVFP4 drafter = `run-fast.sh`** | **104.5** |
+| **S4b** | **S3 + NVFP4 drafter = previous `run-fast.sh`** | **104.5** |
+
+**Second sweep** (each row adds to the one above; run-to-run noise is about
+±3 tok/s, so these used 3 runs where it mattered):
+
+| Step | Config | tok/s |
+|---|---|---|
+| T0 | S4b, re-measured | 104.7 |
+| T1 | + GB10 skinny-GEMM plans ([patch 7](#7-patch_vllm_qwen4_gb10_skinny_gemm_planspy)) | 103.6 |
+| T2 | + 65,536-row drafter head ([patch 6](#6-patch_vllm_dflash_draft_vocab_trimpy)) | 109.1 |
+| T3 | + NVFP4 drafter attention | 105.9–110.0 |
+| T4 | + NVFP4 hyper-connection up projections ([patch 8](#8-patch_vllm_qwen4_hc_up_quantpy)) | 113.3 |
+| T5 | + NVFP4 target attention (was FP8) | 117.6 |
+| **T6** | **+ NVFP4 hyper-connection down+inject projections ([patch 10](#10-patch_vllm_qwen4_hc_down_quantpy)) = `run-fast.sh`** | **122.6** |
+
+T3 measured 110.0 in one session and 105.9 in another; it is kept because
+T4 and T5 were measured on top of it. T6 was measured against a T5 control
+in the same session (113.3 → 122.6; that session ran a little slower
+overall). Re-checked after making T6 the default: 121.4 and 121.5 tok/s.
 
 `bench/smoke.py`'s 800-word essay (temperature 0.7) went from 57–58 tok/s at S0
-to 83–85 tok/s with `run-fast.sh`.
+to 83–85 tok/s at S4b.
 
 ### llama-benchy
 
@@ -420,25 +583,32 @@ and depth size in GPT-2 tokens, which are about 19% off on its prompt text.
 `Tokenizer: Qwen4Tokenizer from …`, and exits instead of falling back. Keep
 that in mind when comparing against Qwen4 numbers posted elsewhere.
 
-Results, `./run-fast.sh`, llama-benchy 0.4.0, `--latency-mode generation`, 3 runs:
+Results, `./run-fast.sh` (T6), llama-benchy 0.4.0, `--latency-mode generation`, 3 runs:
 
 | test | t/s | peak t/s | ttfr (ms) |
 |---|---|---|---|
-| pp2048 | 6098 ± 48 | | 380 |
-| tg128 | 109.6 ± 7.9 | 111.3 | |
-| pp2048 @ d4096 | 6350 ± 53 | | 1012 |
-| tg128 @ d4096 | 111.9 ± 11.4 | 116.0 | |
-| pp2048 @ d16384 | 6080 ± 16 | | 3076 |
-| tg128 @ d16384 | 104.0 ± 1.9 | 108.3 | |
-| pp2048 @ d32768 | 5967 ± 8 | | 5879 |
-| tg128 @ d32768 | 105.4 ± 7.7 | 109.7 | |
+| pp2048 | 5544 ± 853 | | 419 |
+| tg128 | 128.8 ± 4.1 | 129.5 | |
+| pp2048 @ d4096 | 5937 ± 348 | | 1078 |
+| tg128 @ d4096 | 124.8 ± 4.0 | 126.2 | |
+| pp2048 @ d16384 | 5580 ± 273 | | 3350 |
+| tg128 @ d16384 | 125.6 ± 15.0 | 126.2 | |
+| pp2048 @ d32768 | 5827 ± 21 | | 6015 |
+| tg128 @ d32768 | 133.8 ± 9.8 | 135.9 | |
 
 | concurrency | tg128 t/s total | t/s per request | pp2048 ttfr (ms) |
 |---|---|---|---|
-| 1 | 107.5 | 107.5 | 364 |
-| 2 | 175.5 | 89.8 | 687 |
-| 4 | 241.1 | 65.1 | 1280 |
-| 8 | 223.6 (peak 405) | 41.0 | 2185 |
+| 1 | 129.0 | 129.0 | 443 |
+| 2 | 186.5 | 94.8 | 815 |
+| 4 | 267.1 | 70.7 | 1333 |
+| 8 | 293.6 (peak 426) | 44.4 | 2357 |
+
+The previous `run-fast.sh` (S4b) measured tg128 104–112 t/s at the same depths
+and 107.5 / 175.5 / 241.1 / 223.6 t/s total at concurrency 1 / 2 / 4 / 8.
+Prefill is unchanged within noise. llama-benchy's tg128 barely moved between
+T5 and T6 (about 128 t/s for both); `bench/decode.py` shows the difference
+better because its outputs run to 1000 tokens. tg128 also reads higher than
+`bench/decode.py` overall, because its prompts are short.
 
 Generation (tg) varies ±5–10 t/s from run to run, because speculative
 decoding accepts a different number of tokens depending on the text. An
@@ -451,10 +621,15 @@ checkpoint as shipped: `DRAFT_LM_HEAD_QUANT=none ./run.sh`, which keeps the BF16
 layers and runs MTP with 3 draft tokens and the original head. Both ran on the
 same Spark, on the same day, with the same tools and seeds.
 
+The tool-eval-bench and quality-gate tables below were measured on the
+previous `run-fast.sh` (S4b, 104.5 tok/s). The current one (T6) adds NVFP4
+attention and hyper-connection projections and the trimmed drafter head;
+it was re-checked with the repeated-sampling test further down.
+
 **[tool-eval-bench](https://pypi.org/project/tool-eval-bench/) 3.2.0** (109
 agent and tool-calling scenarios; `--seed 42 --temperature 0 --hardmode`):
 
-| | run-fast | reference |
+| | run-fast (S4b) | reference |
 |---|---|---|
 | score | 91 / 100 | 92 / 100 |
 
@@ -466,7 +641,7 @@ published FP8 and NVFP4 recipes elsewhere score 93.
 [prestonlogan/Qwen4-35B-Single-DGX-Spark](https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark),
 run unmodified (`--repeats 10`):
 
-| test | run-fast | reference |
+| test | run-fast (S4b) | reference |
 |---|---|---|
 | 60-step chained arithmetic (10 sampled) | 10/10 | 9/10 |
 | math (greedy) | 5/5 | 5/5 |
@@ -482,17 +657,19 @@ were re-tested with **repeated sampling** using the same prompts, graders and
 loop detector (temperature 1.0, 4 code tasks × 10 seeds with thinking on,
 plus 30 list runs):
 
-| test | run-fast | reference |
-|---|---|---|
-| code, 40 sampled solutions | **37/40** | 34/40 |
-| ↳ `rle_codec` (the greedy miss) | 7/10 | 5/10 |
-| 300-item list | 22/30 | 22/30 |
-| repetition loops | 2/70 | 2/70 |
+| test | run-fast (T6, current) | run-fast (T5) | run-fast (S4b) | reference |
+|---|---|---|---|---|
+| code, 40 sampled solutions | **38/40** | 38/40 | 37/40 | 34/40 |
+| ↳ `rle_codec` (the greedy miss) | 9/10 | 8/10 | 7/10 | 5/10 |
+| 300-item list | 19/30 (mean score 0.455); re-run: 49/60 (0.535) | 20/30 (0.504) | 22/30 (0.412) | 22/30 (0.476) |
+| repetition loops | 0/130 | 0/70 | 2/70 | 2/70 |
 
 The reference loops at the same rate, and `rle_codec` is a coin-flip task for
 both setups. The model often appends its own self-test, which feeds digits to
-an encoder that only accepts letters and crashes. Conclusion: **no measurable
-quality loss from `run-fast.sh`**, at 2.4× the reference's decode speed.
+an encoder that only accepts letters and crashes. The current config's
+first 30 list runs passed 19/30, so 60 more were run: 49/60 (mean score
+0.535), above the reference's rate. Conclusion: **no measurable quality loss
+from `run-fast.sh`**, at 2.8× the reference's decode speed.
 
 Reproduce: start the server, then
 `pip install tool-eval-bench==3.2.0 && tool-eval-bench --base-url http://localhost:8000 --model spark --backend vllm --seed 42 --temperature 0 --hardmode`
@@ -515,6 +692,10 @@ Measured on this setup, so you don't have to:
 - **`local-inference-lab/Qwen4-35B-A3B-NVFP4`** (MXFP8 dense layers): slower than RadixArk here (29.7 vs 34 tok/s without speculation). The FlashInfer MXFP8 linear kernel is slow at batch 1 on SM 12.1.
 - **Official `Qwen/Qwen4-35B-A3B-FP8`:** GDN projections and lm_head stay BF16 and the experts are FP8, so it reads more bytes per token.
 - **eugr's `vllm-node-b12x` image:** its pinned vLLM fork has no Qwen4 architecture.
+- **A larger drafter head:** 98,304 rows was slower than 65,536 (105.3 vs 109.1 tok/s).
+- **FP8 instead of NVFP4 hyper-connection projections:** up 107.7 vs 112.0 tok/s; down+inject 115.2 vs 122.6.
+- **The fused BF16 HC up kernel** (`HC_UP_FUSED=1`, patch 9): slower than NVFP4 up projections (109.9 vs 113.3).
+- **FP8 QSA indexer projection (fused into qkv) and FP8 PLE `kv_proj`:** no gain on top of `run-fast.sh` (115.3 vs 117.6, within noise).
 
 ## Troubleshooting
 

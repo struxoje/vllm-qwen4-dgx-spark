@@ -39,6 +39,26 @@ RUN python3 /opt/qwen4/patch_vllm_qwen4_dflash_taps.py
 COPY patches/patch_vllm_spec_draft_quant_config.py /opt/qwen4/
 RUN cd /tmp && python3 /opt/qwen4/patch_vllm_spec_draft_quant_config.py
 
+# DFlash2 drafter with a trimmed-vocabulary NVFP4 head (DFLASH_DRAFT_VOCAB).
+COPY patches/patch_vllm_dflash_draft_vocab_trim.py /opt/qwen4/
+RUN cd /tmp && python3 /opt/qwen4/patch_vllm_dflash_draft_vocab_trim.py
+
+# Tuned low-latency GEMM plans for the 35B-A3B's small BF16 decode GEMMs on GB10.
+COPY patches/patch_vllm_qwen4_gb10_skinny_gemm_plans.py /opt/qwen4/
+RUN cd /tmp && python3 /opt/qwen4/patch_vllm_qwen4_gb10_skinny_gemm_plans.py
+
+# Online quantization for the hyper-connection up projections (QWEN4_HC_UP_QUANT=1).
+COPY patches/patch_vllm_qwen4_hc_up_quant.py /opt/qwen4/
+RUN cd /tmp && python3 /opt/qwen4/patch_vllm_qwen4_hc_up_quant.py
+
+# Fused hyper-connection up+gate+mix kernel on SM 12.x (QWEN4_HC_UP_FUSED=1).
+COPY patches/patch_vllm_qwen4_hc_up_fused_sm12x.py /opt/qwen4/
+RUN cd /tmp && python3 /opt/qwen4/patch_vllm_qwen4_hc_up_fused_sm12x.py
+
+# Online quantization for the hyper-connection down+inject projections (QWEN4_HC_DOWN_QUANT=1).
+COPY patches/patch_vllm_qwen4_hc_down_quant.py /opt/qwen4/
+RUN cd /tmp && python3 /opt/qwen4/patch_vllm_qwen4_hc_down_quant.py
+
 COPY entrypoint.sh /opt/qwen4/entrypoint.sh
 RUN chmod +x /opt/qwen4/entrypoint.sh
 ENTRYPOINT ["/opt/qwen4/entrypoint.sh"]
